@@ -104,9 +104,27 @@ async def ensure_flow_session(page: Any, project_id: str) -> None:
     if problem is not None:
         raise problem
     # A consent dialog left open by an earlier upload covers the whole editor; every
-    # later click then times out as fake "selector drift".
+    # later click then times out as fake "selector drift". Close it with Cancel (never
+    # "I agree": only the account owner may affirm rights) so text-only renders still
+    # work; an upload in this run will raise it again and fail with a clear message.
     if await _consent_pending(page):
-        raise FlowUploadConsentError(UPLOAD_CONSENT_MESSAGE)
+        await _dismiss_consent(page)
+        if await _consent_pending(page):
+            raise FlowUploadConsentError(UPLOAD_CONSENT_MESSAGE)
+
+
+async def _dismiss_consent(page: Any) -> None:
+    """Close Flow's upload rights dialog with its Cancel button, if it is open."""
+    try:
+        dialog = page.locator(UPLOAD_CONSENT_DIALOG)
+        cancel = dialog.get_by_role("button", name="Cancel")
+        if await cancel.count():
+            await cancel.first.click(timeout=5_000)
+        else:
+            await page.keyboard.press("Escape")
+        await page.wait_for_timeout(500)
+    except Exception:  # noqa: BLE001 - best effort; the caller re-checks
+        pass
 
 
 async def _consent_pending(page: Any) -> bool:
@@ -175,9 +193,13 @@ async def _with_flow_page(args: argparse.Namespace, work: Any) -> int:
                 if problem is not None:
                     raise problem from exc
                 if await _consent_pending(page):
+                    await _dismiss_consent(page)
                     raise FlowUploadConsentError(UPLOAD_CONSENT_MESSAGE) from exc
                 raise
         finally:
+            # Never leave the rights dialog covering the editor for the next render.
+            if await _consent_pending(page):
+                await _dismiss_consent(page)
             if owned:
                 await page.close()
 
