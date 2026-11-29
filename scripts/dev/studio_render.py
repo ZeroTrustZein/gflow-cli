@@ -175,9 +175,29 @@ async def _fetch_image(page: Any, url: str, media_id: str) -> bytes:
     return await resp.body()
 
 
+async def _connect(pw: Any, cdp: str, attempts: int = 3, timeout_ms: int = 30_000) -> Any:
+    """Attach to the Flow browser, retrying a hung attach.
+
+    The browser's CDP endpoint sometimes answers but the attach to its tabs stalls
+    (seen 29 Nov 2026: two 180 s hangs while /json/version replied instantly; a fresh
+    attach right after took 0.6 s). Short attempts recover; the default 180 s one fails
+    the customer's render.
+    """
+    last: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            return await pw.chromium.connect_over_cdp(cdp, timeout=timeout_ms)
+        except Exception as exc:  # noqa: BLE001 - retried, then re-raised
+            last = exc
+            print(f"connect_over_cdp attempt {attempt} failed: {exc!s:.200}", file=sys.stderr)
+            await asyncio.sleep(2)
+    assert last is not None
+    raise last
+
+
 async def _with_flow_page(args: argparse.Namespace, work: Any) -> int:
     async with async_playwright() as pw:
-        browser = await pw.chromium.connect_over_cdp(args.cdp)
+        browser = await _connect(pw, args.cdp)
         if not browser.contexts:
             raise FlowSessionError("No browser context — is the Flow Chrome running?")
         page, owned = await flow_page(browser.contexts[0], args.project)
