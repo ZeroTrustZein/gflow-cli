@@ -142,14 +142,27 @@ async def flow_page(context: Any, project_id: str) -> tuple[Any, bool]:
     """
     target = project_url(project_id)
     pages = list(getattr(context, "pages", ()) or ())
+    found: tuple[Any, bool] | None = None
     for page in pages:
         url = str(getattr(page, "url", "") or "")
         if url.startswith(target) and "/edit/" not in url:
-            return page, False
-    for page in pages:
-        if str(getattr(page, "url", "") or "").startswith(FLOW_ORIGIN):
-            return page, False
-    return await context.new_page(), True
+            found = (page, False)
+            break
+    if found is None:
+        for page in pages:
+            if str(getattr(page, "url", "") or "").startswith(FLOW_ORIGIN):
+                found = (page, False)
+                break
+    if found is None:
+        found = (await context.new_page(), True)
+    # A background tab is not painted: Playwright's "stable" check then never passes
+    # and clicks expire (2026-12-06: a reused Flow tab behind about:blank tabs failed
+    # the model-menu click on every attempt, and even a screenshot timed out).
+    try:
+        await found[0].bring_to_front()
+    except Exception:  # noqa: BLE001 - best effort; the run reports its own failure
+        pass
+    return found
 
 
 def write_result(args: argparse.Namespace, project_id: str, media_id: str) -> None:

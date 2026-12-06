@@ -242,17 +242,32 @@ class EditorGateMixin(AgentModeMixin):
         await guard_promo(page)
         dialog = page.locator(DIALOG).first
         try:
-            if not await dialog.is_visible():
-                return
-            close = page.locator(DIALOG_CLOSE).first
-            via = "close" if await close.count() else "escape"
-            if via == "close":
-                await close.click(timeout=3000)
-            else:
-                await page.keyboard.press("Escape")
-            log.info("migrated.dialog_dismissed", via=via)
+            if await dialog.is_visible():
+                close = page.locator(DIALOG_CLOSE).first
+                via = "close" if await close.count() else "escape"
+                if via == "close":
+                    await close.click(timeout=3000)
+                else:
+                    await page.keyboard.press("Escape")
+                log.info("migrated.dialog_dismissed", via=via)
         except Exception as e:  # noqa: BLE001 - best-effort, never the failure itself
             log.warning("migrated.dialog_not_dismissed", error=str(e)[:200])
+        # A backdrop can outlive its dialog/menu (no [role=dialog] left to close) and
+        # still swallow the next click: Studio saw `.settings-trigger-button ... covered
+        # by div.cdk-overlay-backdrop` on 2026-12-06. Escape it, then click it away.
+        backdrop = page.locator(".cdk-overlay-backdrop-showing")
+        try:
+            for attempt in range(4):
+                if not await backdrop.count():
+                    return
+                if attempt < 3:
+                    await page.keyboard.press("Escape")
+                else:
+                    await backdrop.last.click(timeout=2000, force=True)
+                await page.wait_for_timeout(300)
+            log.info("migrated.backdrop_dismissed", left=await backdrop.count())
+        except Exception as e:  # noqa: BLE001 - best-effort, never the failure itself
+            log.warning("migrated.backdrop_not_dismissed", error=str(e)[:200])
 
     # --- clicking, and saying why a click did not land ---------------------------
 

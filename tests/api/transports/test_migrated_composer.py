@@ -286,7 +286,13 @@ class FakeLocator:
             self.page, self.kind, self.items[index : index + 1], visible=self.visible
         )
 
-    def filter(self, *, has: FakeLocator | None = None, has_text: Any = None) -> FakeLocator:
+    def filter(
+        self,
+        *,
+        has: FakeLocator | None = None,
+        has_text: Any = None,
+        has_not_text: Any = None,
+    ) -> FakeLocator:
         items = self.items
         if has is not None and has.kind == "ours":  # overlays we are allowed to dismiss
             items = [i for i in items if i in ("pane", "menu", "lingering-menu")]
@@ -302,6 +308,13 @@ class FakeLocator:
         if has_text is not None:
             pat = has_text if hasattr(has_text, "search") else re.compile(re.escape(str(has_text)))
             items = [i for i in items if pat.search(i.text if isinstance(i, Radio) else str(i))]
+        if has_not_text is not None:
+            npat = (
+                has_not_text
+                if hasattr(has_not_text, "search")
+                else re.compile(re.escape(str(has_not_text)))
+            )
+            items = [i for i in items if not npat.search(i.text if isinstance(i, Radio) else str(i))]
         return FakeLocator(self.page, self.kind, items, visible=self.visible)
 
     def locator(self, css: str) -> FakeLocator:
@@ -815,6 +828,10 @@ class FakePage:
             # model menu — so a snackbar or tooltip in the same CDK container is left
             # alone. Marker locator; the pane filter below decides per overlay.
             return FakeLocator(self, "ours", ["ours"])
+        if css == "[role='menuitem']:visible":
+            # Held across the picker click, so re-read the menu on every use, like a
+            # real (lazy) Playwright locator.
+            return _LazyMenuItems(self)
         if css == "[role='menuitem']":
             return FakeLocator(self, "menuitem", list(dom.models) if dom.menu_open else [])
         if css == "textarea":
@@ -859,14 +876,39 @@ class FakePage:
         if css == "flow-upload-consent-dialog":
             # The upload-terms element opens here only when a test puts it there on load.
             return FakeLocator(self, "consent", ["consent"] if dom.consent_present else [])
+        if css == ".cdk-overlay-backdrop-showing":
+            # The stray-backdrop sweep in _dismiss_dialog: no leftover backdrop here.
+            return FakeLocator(self, "backdrop", [])
         raise AssertionError(f"composer used an unmodelled selector: {css!r}")
+
+
+class _LazyMenuItems(FakeLocator):
+    """`[role='menuitem']:visible`, re-queried on each read."""
+
+    def __init__(self, page: FakePage) -> None:
+        super().__init__(page, "menuitem", [])
+
+    @property  # type: ignore[override]
+    def items(self) -> list[Any]:
+        dom = self.page.dom
+        return list(dom.models) if dom.menu_open else []
+
+    @items.setter
+    def items(self, _value: list[Any]) -> None:
+        return
 
 
 class _ButtonLocator(FakeLocator):
     def __init__(self, page: FakePage) -> None:
         super().__init__(page, "button", [])
 
-    def filter(self, *, has: FakeLocator | None = None, has_text: Any = None) -> FakeLocator:
+    def filter(
+        self,
+        *,
+        has: FakeLocator | None = None,
+        has_text: Any = None,
+        has_not_text: Any = None,
+    ) -> FakeLocator:
         pat = self.page._pending_lig
         lig = pat.pattern if pat is not None else ""
         if "arrow_drop_down" in lig:

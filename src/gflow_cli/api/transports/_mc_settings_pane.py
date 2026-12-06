@@ -59,6 +59,8 @@ if TYPE_CHECKING:
     from gflow_cli.api.video import GenerateVideoRequest
 
 log = structlog.get_logger(__name__)
+#: Opens of the image model menu before giving up (the pane re-renders while saving).
+MODEL_MENU_ATTEMPTS = 3
 #: The generation settings pane, which holds the duration slider and the quote label.
 SETTINGS_PANE = ".cdk-overlay-pane flow-prompt-box-settings"
 
@@ -709,29 +711,47 @@ class SettingsPaneMixin(EditorGateMixin):
         if matcher.matches(current):
             log.info("migrated.image_model_already_selected", model=current, requested=model.value)
             return
-        await self._click(page, button, named="image model picker", timeout=4000)
-        items = page.locator(MENU_ITEM)
-        try:
-            await items.first.wait_for(state="visible", timeout=5000)
-        except PlaywrightTimeoutError as e:
-            # #1773: a raw TimeoutError here exited 1 with `charged: maybe`; nothing
-            # has been submitted yet, so it is drift (exit 23), as in `_select_model`.
-            raise UiSelectorDriftError(
-                detail=(
-                    f"migrated host: image model menu ({MENU_ITEM}) did not open after "
-                    f"clicking the picker showing {current!r} (host=migrated)"
-                ),
-            ) from e
-        offered = [text.strip() for text in await items.all_text_contents()]
-        hits = matcher.hits(offered)
-        if len(hits) != 1:
-            await page.keyboard.press("Escape")
-            raise ConfigurationError(
-                detail=(
-                    f"image model '{model.value}' matched {len(hits)} entries on the migrated "
-                    f"host; offered: {', '.join(offered)}"
-                ),
-                remediation_hint="Choose one offered image model or omit --model.",
-            )
-        await items.nth(hits[0]).click(timeout=4000)
-        log.info("migrated.image_model_selected", model=offered[hits[0]], requested=model.value)
+        # Visible items only, and retried: Flow's pane re-renders while it saves
+        # settings, which can close the menu between "items visible" and the click
+        # (field-seen 2026-12-06: the item resolved, then never became clickable).
+        items = page.locator(f"{MENU_ITEM}:visible")
+        for attempt in range(MODEL_MENU_ATTEMPTS):
+            await self._click(page, button, named="image model picker", timeout=4000)
+            try:
+                await items.first.wait_for(state="visible", timeout=5000)
+            except PlaywrightTimeoutError as e:
+                if attempt + 1 < MODEL_MENU_ATTEMPTS:
+                    log.info("migrated.image_model_menu_retry", attempt=attempt + 1)
+                    await page.keyboard.press("Escape")
+                    await asyncio.sleep(0.5)
+                    continue
+                # #1773: a raw TimeoutError here exited 1 with `charged: maybe`; nothing
+                # has been submitted yet, so it is drift (exit 23), as in `_select_model`.
+                raise UiSelectorDriftError(
+                    detail=(
+                        f"migrated host: image model menu ({MENU_ITEM}) did not open after "
+                        f"clicking the picker showing {current!r} (host=migrated)"
+                    ),
+                ) from e
+            offered = [text.strip() for text in await items.all_text_contents()]
+            hits = matcher.hits(offered)
+            if len(hits) != 1:
+                await page.keyboard.press("Escape")
+                raise ConfigurationError(
+                    detail=(
+                        f"image model '{model.value}' matched {len(hits)} entries on the migrated "
+                        f"host; offered: {', '.join(offered)}"
+                    ),
+                    remediation_hint="Choose one offered image model or omit --model.",
+                )
+            try:
+                await items.nth(hits[0]).click(timeout=4000)
+            except Exception:
+                if attempt + 1 < MODEL_MENU_ATTEMPTS:
+                    log.info("migrated.image_model_menu_retry", attempt=attempt + 1)
+                    await page.keyboard.press("Escape")
+                    await asyncio.sleep(0.5)
+                    continue
+                raise
+            log.info("migrated.image_model_selected", model=offered[hits[0]], requested=model.value)
+            return
