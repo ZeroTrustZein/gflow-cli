@@ -140,29 +140,59 @@ async def flow_page(context: Any, project_id: str) -> tuple[Any, bool]:
     Returns ``(page, owned)``. An owned page is opened for this render only and
     closed afterwards, so a broken session leaves no trail of tabs behind.
     """
+    # A hidden tab (not the active tab of its window) is not painted: Playwright's
+    # "stable" check never passes and every click expires (2026-12-06). bring_to_front()
+    # fixed that but raised the window over whatever Zein was doing on every render.
+    # So: drive a Flow tab only while it is visible, else give Flow its own window
+    # opened in the background (active tab of its window = painted, never focused).
     target = project_url(project_id)
     pages = list(getattr(context, "pages", ()) or ())
-    found: tuple[Any, bool] | None = None
-    for page in pages:
-        url = str(getattr(page, "url", "") or "")
-        if url.startswith(target) and "/edit/" not in url:
-            found = (page, False)
-            break
-    if found is None:
-        for page in pages:
-            if str(getattr(page, "url", "") or "").startswith(FLOW_ORIGIN):
-                found = (page, False)
-                break
-    if found is None:
-        found = (await context.new_page(), True)
-    # A background tab is not painted: Playwright's "stable" check then never passes
-    # and clicks expire (2026-12-06: a reused Flow tab behind about:blank tabs failed
-    # the model-menu click on every attempt, and even a screenshot timed out).
+    flow = [p for p in pages if str(getattr(p, "url", "") or "").startswith(FLOW_ORIGIN)]
+    flow.sort(key=lambda p: not str(getattr(p, "url", "")).startswith(target))
+    hidden = []
+    for page in flow:
+        if "/edit/" in str(getattr(page, "url", "")):
+            continue
+        if await _is_visible(page):
+            return page, False
+        hidden.append(page)
+    for page in hidden:  # stale, unpainted Flow tabs: never driven, so not kept
+        try:
+            await page.close()
+        except Exception:  # noqa: BLE001 - best effort
+            pass
+    page = await _background_window(context)
+    if page is not None:
+        return page, False  # kept and reused: no new window per render
+    return await context.new_page(), True
+
+
+async def _is_visible(page: Any) -> bool:
     try:
-        await found[0].bring_to_front()
-    except Exception:  # noqa: BLE001 - best effort; the run reports its own failure
-        pass
-    return found
+        return await page.evaluate("document.visibilityState") == "visible"
+    except Exception:  # noqa: BLE001 - a page we cannot read is not one to drive
+        return False
+
+
+async def _background_window(context: Any) -> Any | None:
+    """A new window, opened without activating it, holding one blank tab; None on failure."""
+    browser = getattr(context, "browser", None)
+    if browser is None or not hasattr(browser, "new_browser_cdp_session"):
+        return None
+    try:
+        before = set(context.pages)
+        cdp = await browser.new_browser_cdp_session()
+        await cdp.send(
+            "Target.createTarget", {"url": "about:blank", "newWindow": True, "background": True}
+        )
+        for _ in range(40):
+            fresh = [p for p in context.pages if p not in before]
+            if fresh:
+                return fresh[0]
+            await asyncio.sleep(0.1)
+    except Exception as exc:  # noqa: BLE001 - fall back to a plain tab
+        print(f"background window failed: {exc!s:.200}", file=sys.stderr)
+    return None
 
 
 def write_result(args: argparse.Namespace, project_id: str, media_id: str) -> None:
