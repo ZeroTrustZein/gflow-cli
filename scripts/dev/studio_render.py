@@ -100,7 +100,9 @@ def session_problem(url: str, project_id: str) -> FlowSessionError | None:
 
 async def ensure_flow_session(page: Any, project_id: str) -> None:
     """Open the configured project in the Flow tab and reject dead sessions early."""
-    if not str(getattr(page, "url", "") or "").startswith(project_url(project_id)):
+    url = str(getattr(page, "url", "") or "")
+    # An /edit/<media> page also starts with the project URL but has no prompt composer.
+    if not url.startswith(project_url(project_id)) or "/edit/" in url:
         await page.goto(project_url(project_id), wait_until="domcontentloaded", timeout=45_000)
     problem = session_problem(page.url, project_id)
     if problem is not None:
@@ -152,9 +154,10 @@ async def flow_page(context: Any, project_id: str) -> tuple[Any, bool]:
     flow = [p for p in pages if str(getattr(p, "url", "") or "").startswith(FLOW_ORIGIN)]
     flow.sort(key=lambda p: not str(getattr(p, "url", "")).startswith(target))
     hidden = []
+    # A tab left on an image's /edit/ page (a crashed region edit, a manual look) is reused
+    # like any other; ensure_flow_session navigates it back. Skipping it opened one more
+    # window per render until the taskbar filled up (2026-12-09).
     for page in flow:
-        if "/edit/" in str(getattr(page, "url", "")):
-            continue
         if await _is_visible(page):
             return page, False
         hidden.append(page)

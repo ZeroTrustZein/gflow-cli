@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
@@ -26,6 +27,8 @@ def _load(name: str) -> ModuleType:
 
 
 studio_render = _load("studio_render")
+sys.modules["studio_render"] = studio_render
+studio_edit = _load("studio_edit")
 studio_video = _load("studio_video")
 
 PROJECT = "ff537a09-26f1-4da0-a908-227d18939755"
@@ -42,10 +45,19 @@ class FakeLocator:
 
 
 class FakePage:
-    def __init__(self, url: str, *, consent: bool = False) -> None:
+    def __init__(self, url: str, *, consent: bool = False, visible: bool = True) -> None:
         self.url = url
         self.consent = consent
+        self.visible = visible
+        self.closed = False
         self.navigations: list[str] = []
+
+    async def evaluate(self, expression: str) -> object:
+        assert expression == "document.visibilityState"
+        return "visible" if self.visible else "hidden"
+
+    async def close(self) -> None:
+        self.closed = True
 
     async def goto(self, url: str, **kwargs: object) -> None:
         self.navigations.append(url)
@@ -84,6 +96,17 @@ def test_flow_page_prefers_the_project_tab() -> None:
     context = FakeContext(FakePage("https://weather.com/x"), project)
     page, owned = asyncio.run(studio_render.flow_page(context, PROJECT))
     assert (page, owned, context.created) == (project, False, [])
+
+
+def test_flow_page_never_drives_a_hidden_flow_tab() -> None:
+    # A hidden tab is not painted (every click expires); the old fix raised the window
+    # over the user's work on each render. A hidden tab is closed and replaced instead.
+    hidden = FakePage(TARGET, visible=False)
+    context = FakeContext(hidden)
+    page, owned = asyncio.run(studio_render.flow_page(context, PROJECT))
+    assert hidden.closed is True
+    assert page is not hidden
+    assert page is context.created[0] and owned is True  # no CDP browser in the fake
 
 
 def test_flow_page_opens_its_own_tab_when_no_flow_tab_exists() -> None:
@@ -198,6 +221,65 @@ def test_media_id_downloads_google_2k(monkeypatch: pytest.MonkeyPatch, tmp_path:
     assert seen["out"].read_bytes() == b"2K"
     assert seen["upscale"]["media_id"] == MEDIA
     assert seen["result"] == {"project_id": PROJECT, "media_id": MEDIA}
+
+
+@pytest.mark.parametrize("count", [0, 9])
+def test_edit_validation_rejects_wrong_item_count(count: int) -> None:
+    with pytest.raises(ValueError, match="1..8"):
+        studio_edit.validate_edits([{"x": 0.5, "y": 0.5, "text": "x"}] * count)
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"x": -0.1, "y": 0.5, "text": "x"},
+        {"x": 0.5, "y": 1.1, "text": "x"},
+        {"x": 0.5, "y": 0.5, "text": ""},
+        {"x": 0.5, "y": 0.5, "text": "x" * 301},
+    ],
+)
+def test_edit_validation_rejects_bad_coordinates_or_text(item: dict[str, Any]) -> None:
+    with pytest.raises(ValueError):
+        studio_edit.validate_edits([item])
+
+
+def test_edit_fraction_to_pixel_mapping() -> None:
+    assert studio_edit.fraction_to_pixel(
+        {"x": 100, "y": 50, "width": 800, "height": 600}, 0.25, 0.75
+    ) == (300, 500)
+
+
+def test_edit_result_json_shape() -> None:
+    assert studio_edit.result_json(PROJECT, "new-media", MEDIA) == {
+        "project_id": PROJECT,
+        "media_id": "new-media",
+        "source_media_id": MEDIA,
+    }
+
+
+PNG_MAGIC = bytes.fromhex("89504e470d0a1a0a")
+
+
+def _png(width: int, height: int) -> bytes:
+    return PNG_MAGIC + (13).to_bytes(4, "big") + b"IHDR" + width.to_bytes(4, "big") + height.to_bytes(4, "big")
+
+
+def test_edit_png_size_reads_ihdr_and_rejects_non_png() -> None:
+    assert studio_edit.png_size(_png(1344, 756)) == (1344, 756)
+    with pytest.raises(studio_edit.FlowSessionError, match="not a PNG"):
+        studio_edit.png_size(bytes.fromhex("ffd8ffe0") + b"0" * 40)
+
+
+def test_edit_to_png_passes_png_through() -> None:
+    data = _png(10, 10)
+    assert studio_edit._to_png(data) == data
+
+
+def test_edit_debug_dir_is_opt_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("STUDIO_EDIT_DEBUG_DIR", raising=False)
+    assert studio_edit._debug("x.png") is None
+    monkeypatch.setenv("STUDIO_EDIT_DEBUG_DIR", str(tmp_path / "dbg"))
+    assert studio_edit._debug("x.png") == tmp_path / "dbg" / "x.png"
 
 
 def test_render_failure_is_exit_1_with_type_on_stderr(
