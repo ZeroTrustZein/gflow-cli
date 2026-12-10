@@ -16,6 +16,7 @@ import argparse
 import asyncio
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -37,6 +38,7 @@ STUDIO_MODEL_LABELS: dict[str, Model] = {
     "nano banana pro": Model.GEM_PIX_2,
     "nano banana 2": Model.NARWHAL,
     "nano banana 2 lite": Model.HARBOR_SEAL,
+    "nano banana 3": Model.BELUGA_THINKING_MED,
     "imagen 4": Model.IMAGEN_3_5,
 }
 
@@ -299,7 +301,17 @@ async def render(args: argparse.Namespace) -> int:
     )
 
     async def work(page: Any) -> int:
-        images = await run_images(page, request, project_id=args.project)
+        try:
+            images = await run_images(page, request, project_id=args.project)
+        except Exception as exc:
+            # Nano Banana 3 reaches Flow accounts one by one: where the menu does not
+            # offer it yet, render with Nano Banana 2.1 instead of failing the job.
+            if request.model is not Model.BELUGA_THINKING_MED or "matched 0 entries" not in str(exc):
+                raise
+            print("Nano Banana 3 not offered on this account; using Nano Banana 2.1", file=sys.stderr)
+            images = await run_images(
+                page, replace(request, model=Model.NARWHAL), project_id=args.project
+            )
         if not images:
             raise RuntimeError("Flow returned no image")
         image = images[0]

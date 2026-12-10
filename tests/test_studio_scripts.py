@@ -123,6 +123,7 @@ def test_pending_upload_consent_is_named_not_drift() -> None:
         ("Nano Banana Pro", Model.GEM_PIX_2),
         ("Nano Banana 2", Model.NARWHAL),
         ("nano-pro", Model.GEM_PIX_2),
+        ("Nano Banana 3", Model.BELUGA_THINKING_MED),
     ],
 )
 def test_studio_model_labels_map_to_wire_models(label: str, model: Model) -> None:
