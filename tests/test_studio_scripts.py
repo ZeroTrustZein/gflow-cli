@@ -14,6 +14,7 @@ import pytest
 
 from gflow_cli.api.image import Aspect, Model
 from gflow_cli.api.video import Mode, VideoModel
+from gflow_cli.errors import UiSelectorDriftError
 
 _DEV = Path(__file__).resolve().parents[1] / "scripts" / "dev"
 
@@ -243,6 +244,26 @@ def test_edit_validation_rejects_bad_coordinates_or_text(item: dict[str, Any]) -
         studio_edit.validate_edits([item])
 
 
+def test_edit_validation_keeps_boxes() -> None:
+    edits = studio_edit.validate_edits([
+        {"x": 0.1, "y": 0.2, "w": 0.3, "h": 0.4, "text": " sofa "},
+        {"x": 0.5, "y": 0.5, "text": "lamp"},
+    ])
+    assert edits == [
+        {"x": 0.1, "y": 0.2, "w": 0.3, "h": 0.4, "text": "sofa"},
+        {"x": 0.5, "y": 0.5, "text": "lamp"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "box",
+    [{"w": 0.3}, {"h": 0.3}, {"w": 0, "h": 0.3}, {"w": 0.8, "h": 0.3}, {"w": 0.3, "h": True}],
+)
+def test_edit_validation_rejects_bad_boxes(box: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="box"):
+        studio_edit.validate_edits([{"x": 0.5, "y": 0.5, "text": "x", **box}])
+
+
 def test_edit_fraction_to_pixel_mapping() -> None:
     assert studio_edit.fraction_to_pixel(
         {"x": 100, "y": 50, "width": 800, "height": 600}, 0.25, 0.75
@@ -330,3 +351,151 @@ def test_video_refuses_frame_plus_references(tmp_path: Path) -> None:
     args = _video_args("--image", str(ref), "--reference", str(ref), "--duration", "8")
     with pytest.raises(ValueError, match="Ingredients mode takes references only"):
         studio_video.build_request(args)
+
+
+class FakeKeyboard:
+    def __init__(self) -> None:
+        self.pressed: list[str] = []
+
+    async def press(self, key: str) -> None:
+        self.pressed.append(key)
+
+
+class FakeRetryPage(FakePage):
+    def __init__(self, url: str) -> None:
+        super().__init__(url)
+        self.front_calls = 0
+        self.waits: list[int] = []
+        self.keyboard = FakeKeyboard()
+
+    async def bring_to_front(self) -> None:
+        self.front_calls += 1
+
+    async def wait_for_timeout(self, ms: int) -> None:
+        self.waits.append(ms)
+
+
+def _patch_playwright(monkeypatch: pytest.MonkeyPatch, context: FakeContext) -> None:
+    class FakePW:
+        def __init__(self) -> None:
+            self.chromium = SimpleNamespace(connect_over_cdp=self._connect)
+
+        async def _connect(self, url: str) -> Any:
+            return SimpleNamespace(contexts=[context])
+
+        async def __aenter__(self) -> FakePW:
+            return self
+
+        async def __aexit__(self, *args: object) -> bool:
+            return False
+
+    monkeypatch.setattr(studio_video, "async_playwright", FakePW)
+
+
+def _video_result(out_file: Path) -> SimpleNamespace:
+    return SimpleNamespace(
+        status=SimpleNamespace(succeeded=True, media_id=MEDIA, error_message=None),
+        project_id=PROJECT,
+        local_path=out_file,
+    )
+
+
+def test_video_retries_pre_submit_chooser_drift_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A chooser that never opened spends nothing, so one focus-restored retry is safe."""
+    page = FakeRetryPage(TARGET)
+    _patch_playwright(monkeypatch, FakeContext(page))
+    out, identity = tmp_path / "v.mp4", tmp_path / "v.json"
+    frame = tmp_path / "f.png"
+    frame.write_bytes(b"x")
+    calls: list[Any] = []
+
+    async def flaky_run_video(page: Any, request: Any, **kwargs: Any) -> Any:
+        calls.append(request)
+        if len(calls) == 1:
+            raise UiSelectorDriftError(
+                detail="migrated host: the upload entry opened no file chooser within 8s"
+            )
+        await kwargs["save"](MEDIA, b"MP4")
+        return _video_result(out)
+
+    monkeypatch.setattr(studio_video, "run_video", flaky_run_video)
+    args = studio_video.build_parser().parse_args(
+        [
+            "--project", PROJECT, "--out-file", str(out), "--result-json", str(identity),
+            "--prompt", "slow pan", "--image", str(frame),
+        ]
+    )
+    assert asyncio.run(studio_video.render_video(args)) == 0
+    assert len(calls) == 2
+    assert page.front_calls == 2
+    assert page.keyboard.pressed == ["Escape"]
+    assert page.waits == [500]
+    assert out.read_bytes() == b"MP4"
+    assert json.loads(identity.read_text(encoding="utf-8")) == {
+        "project_id": PROJECT,
+        "media_id": MEDIA,
+    }
+    assert "retrying once" in capsys.readouterr().err
+
+
+def test_video_does_not_retry_other_selector_drift(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    page = FakeRetryPage(TARGET)
+    _patch_playwright(monkeypatch, FakeContext(page))
+    calls: list[Any] = []
+
+    async def broken_run_video(page: Any, request: Any, **kwargs: Any) -> Any:
+        calls.append(request)
+        raise UiSelectorDriftError(detail="migrated host: the prompt box is missing")
+
+    monkeypatch.setattr(studio_video, "run_video", broken_run_video)
+    args = _video_args("--image", str(tmp_path / "f.png"))
+    with pytest.raises(UiSelectorDriftError, match="prompt box"):
+        asyncio.run(studio_video.render_video(args))
+    assert len(calls) == 1
+    assert page.front_calls == 1
+
+
+def _render_args(tmp_path: Path, model: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        out_file=str(tmp_path / 'out.png'), reference=None, prompt='p', aspect='16:9',
+        model=model, project=PROJECT, result_json=None, cdp='http://127.0.0.1:9',
+    )
+
+
+def _fake_flow(monkeypatch: pytest.MonkeyPatch, offered_nb3: bool) -> list[Model]:
+    asked: list[Model] = []
+
+    async def run_images(page: Any, request: Any, project_id: str) -> list[Any]:
+        asked.append(request.model)
+        if request.model is Model.BELUGA_THINKING_MED and not offered_nb3:
+            raise RuntimeError("image model 'BELUGA_THINKING_MED' matched 0 entries on the migrated host")
+        return [SimpleNamespace(fife_url='u', media_name='m')]
+
+    async def with_page(args: Any, work: Any) -> int:
+        return await work(object())
+
+    async def fetch(page: Any, url: str, media: str) -> bytes:
+        return b'png'
+
+    monkeypatch.setattr(studio_render, 'run_images', run_images)
+    monkeypatch.setattr(studio_render, '_with_flow_page', with_page)
+    monkeypatch.setattr(studio_render, '_fetch_image', fetch)
+    return asked
+
+
+def test_render_uses_nano_banana_3_when_offered(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    asked = _fake_flow(monkeypatch, offered_nb3=True)
+    assert asyncio.run(studio_render.render(_render_args(tmp_path, 'Nano Banana 3'))) == 0
+    assert asked == [Model.BELUGA_THINKING_MED]
+
+
+def test_render_falls_back_to_21_where_nano_banana_3_is_not_offered(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    asked = _fake_flow(monkeypatch, offered_nb3=False)
+    assert asyncio.run(studio_render.render(_render_args(tmp_path, 'Nano Banana 3'))) == 0
+    assert asked == [Model.BELUGA_THINKING_MED, Model.NARWHAL]

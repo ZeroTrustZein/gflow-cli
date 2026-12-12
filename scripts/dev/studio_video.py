@@ -26,9 +26,21 @@ from gflow_cli.api.video import (
     reference_cap_for,
     validate_duration_for_model,
 )
+from gflow_cli.errors import UiSelectorDriftError
 from gflow_cli.observability import configure_logging
 
 DEFAULT_CDP = "http://127.0.0.1:9333"
+
+#: Flow's toolbar upload sometimes opens no file chooser on the first click. Measured
+#: 2026-11-30: 2 of 5 clips failed this way, before submit (nothing charged). A tab in
+#: the same browser context taking focus is a known cause
+#: (docs/superpowers/spikes/2026-10-27-lost-video-submit-recovery.md). Restore focus and
+#: try once more; a second drift is a real failure, not something to loop on.
+_CHOOSER_DRIFT_MARKERS = (
+    "upload entry opened no file chooser",
+    "toolbar menu rendered no upload entry",
+)
+_CHOOSER_ATTEMPTS = 2
 
 
 def build_request(args: argparse.Namespace) -> GenerateVideoRequest:
@@ -88,15 +100,29 @@ async def render_video(args: argparse.Namespace) -> int:
             raise RuntimeError("No browser context — is the Flow Chrome running?")
         context = browser.contexts[0]
         page = context.pages[0] if context.pages else await context.new_page()
-        result = await run_video(
-            page,
-            request,
-            project_id=args.project,
-            save=save,
-            poll_timeout_s=args.timeout,
-            download=True,
-            on_started=None,
-        )
+        for attempt in range(_CHOOSER_ATTEMPTS):
+            await page.bring_to_front()
+            try:
+                result = await run_video(
+                    page,
+                    request,
+                    project_id=args.project,
+                    save=save,
+                    poll_timeout_s=args.timeout,
+                    download=True,
+                    on_started=None,
+                )
+                break
+            except UiSelectorDriftError as exc:
+                last = attempt == _CHOOSER_ATTEMPTS - 1
+                if last or not any(m in str(exc) for m in _CHOOSER_DRIFT_MARKERS):
+                    raise
+                print(
+                    "Flow's upload entry opened no file chooser; retrying once with focus restored",
+                    file=sys.stderr,
+                )
+                await page.keyboard.press("Escape")  # close the menu left open by the click
+                await page.wait_for_timeout(500)
 
     if not result.status.succeeded or result.local_path is None:
         reason = result.status.error_message or result.status.status

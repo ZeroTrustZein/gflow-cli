@@ -309,9 +309,15 @@ async def render(args: argparse.Namespace) -> int:
         except Exception as exc:
             # Nano Banana 3 reaches Flow accounts one by one: where the menu does not
             # offer it yet, render with Nano Banana 2.1 instead of failing the job.
-            if request.model is not Model.BELUGA_THINKING_MED or "matched 0 entries" not in str(exc):
+            if (
+                request.model is not Model.BELUGA_THINKING_MED
+                or "matched 0 entries" not in str(exc)
+            ):
                 raise
-            print("Nano Banana 3 not offered on this account; using Nano Banana 2.1", file=sys.stderr)
+            print(
+                "Nano Banana 3 not offered on this account; using Nano Banana 2.1",
+                file=sys.stderr,
+            )
             images = await run_images(
                 page, replace(request, model=Model.NARWHAL), project_id=args.project
             )

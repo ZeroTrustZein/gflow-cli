@@ -1,5 +1,8 @@
 """Edit selected image regions in Google Flow for the Dergham Studio.
 
+Each edit is a point {x, y, text} (Flow selects the object there) or a box
+{x, y, w, h, text} (top-left corner and size; Flow edits that area). All are fractions.
+
     python scripts/dev/studio_edit.py --project <id> --media-id <id> \
         --edits-json edits.json --out-file edited.png [--result-json result.json]
 """
@@ -104,7 +107,17 @@ def validate_edits(value: Any) -> list[dict[str, float | str]]:
             raise ValueError(f"edit {index + 1} x and y must be fractions from 0 to 1")
         if not isinstance(text, str) or not text.strip() or len(text) > 300:
             raise ValueError(f"edit {index + 1} text must be non-empty and at most 300 characters")
-        edits.append({"x": float(x), "y": float(y), "text": text.strip()})
+        clean: dict[str, float | str] = {"x": float(x), "y": float(y), "text": text.strip()}
+        w, h = item.get("w"), item.get("h")
+        if w is not None or h is not None:
+            # A box: (x, y) is its top-left corner and w, h its size, all fractions of the image.
+            if (isinstance(w, bool) or not isinstance(w, (int, float))
+                    or isinstance(h, bool) or not isinstance(h, (int, float))
+                    or not 0.01 <= w <= 1 or not 0.01 <= h <= 1
+                    or x + w > 1.0001 or y + h > 1.0001):
+                raise ValueError(f"edit {index + 1} box w and h must be fractions that keep it inside the image")
+            clean.update(w=float(w), h=float(h))
+        edits.append(clean)
     return edits
 
 
@@ -116,22 +129,39 @@ def result_json(project_id: str, new_media_id: str, source_media_id: str) -> dic
     return {"project_id": project_id, "media_id": new_media_id, "source_media_id": source_media_id}
 
 
+async def _drag_box(page: Any, x0: float, y0: float, x1: float, y1: float) -> None:
+    """Drag with Flow's Select tool: a drag (not a click) selects a rectangular area."""
+    await page.mouse.move(x0, y0)
+    await page.mouse.down()
+    for step in range(1, 11):
+        await page.mouse.move(x0 + (x1 - x0) * step / 10, y0 + (y1 - y0) * step / 10)
+        await page.wait_for_timeout(30)
+    await page.mouse.up()
+
+
 async def _stage_edit(page: Any, bounds: Any, edit: dict[str, float | str]) -> None:
     box = await bounds.bounding_box()
     if not box or box["width"] <= 0 or box["height"] <= 0:
         raise FlowSessionError("Flow editor main image has no displayed bounds")
     x, y = fraction_to_pixel(box, float(edit["x"]), float(edit["y"]))
+    is_box = "w" in edit
+    if is_box:
+        x1, y1 = fraction_to_pixel(box, float(edit["x"]) + float(edit["w"]), float(edit["y"]) + float(edit["h"]))
     textbox = page.locator(_TEXTBOX).last
     # "Finding segments" runs after the editor opens; a click before it ends opens nothing.
     for attempt in range(4):
-        await page.mouse.click(x, y)
+        if is_box:
+            await _drag_box(page, x, y, x1, y1)
+        else:
+            await page.mouse.click(x, y)
         try:
             await textbox.wait_for(state="visible", timeout=15_000)
             break
         except Exception:  # noqa: BLE001 - retry the click, then fail below
             if attempt == 3:
+                what = "the box" if is_box else "an object"
                 raise FlowSessionError(
-                    f"Flow did not select an object at ({edit['x']:.2f}, {edit['y']:.2f}) of the image"
+                    f"Flow did not select {what} at ({edit['x']:.2f}, {edit['y']:.2f}) of the image"
                 ) from None
     await textbox.click()
     await page.keyboard.type(str(edit["text"]))
@@ -146,6 +176,26 @@ async def _staged_count(page: Any) -> int:
     if found is None:
         raise FlowSessionError(f"Could not read the staged edit count from {label!r}")
     return int(found.group(1))
+
+
+_ERROR_TOAST_JS = r"""() => [...document.querySelectorAll('[role=alert],[role=status],[aria-live]')]
+    .map(e => (e.innerText || '').trim()).filter(t => /^error\b/i.test(t))
+    .map(t => t.replace(/^error\s*/i, '').replace(/\s*Dismiss$/i, '').trim())"""
+
+
+async def _flow_error(page: Any, wait_ms: int) -> str | None:
+    """Text of an error toast Flow shows within ``wait_ms`` (its toasts start with an 'error' icon)."""
+    deadline = time.monotonic() + wait_ms / 1000
+    while True:
+        try:
+            found = await page.evaluate(_ERROR_TOAST_JS)
+        except Exception:  # noqa: BLE001 - the page is navigating
+            found = []
+        if found:
+            return " ".join(found[0].split())
+        if time.monotonic() >= deadline:
+            return None
+        await page.wait_for_timeout(500)
 
 
 async def _download(page: Any, src: str, media_id: str) -> bytes:
@@ -253,6 +303,11 @@ async def _main_edit(page: Any, project: str, media: str, edits: list[dict[str, 
         raise FlowSessionError(f"Flow staged {staged} of {len(edits)} edits; nothing was applied")
     await page.get_by_role("button", name=_APPLY).last.click()
     await page.get_by_role("button", name=_APPLY).last.wait_for(state="hidden", timeout=30_000)
+    # Flow refuses some edits outright (usage limit, policy) with an error toast within seconds.
+    refusal = await _flow_error(page, 6_000)
+    if refusal:
+        await _shot(page, "refused.png")
+        raise FlowSessionError(f"Flow refused the edit: {refusal}")
 
     # Flow edits the image server-side and, in a tab that is not in front, never repaints the
     # editor: it stays blank on the superseded source id. So poll the project grid instead:

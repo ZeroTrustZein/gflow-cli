@@ -27,8 +27,12 @@ def test_cli_aliases() -> None:
 
 
 def test_body_with_an_older_model_token_is_refused() -> None:
-    assert not _body_carries_model('{"imageModelName":"BELUGA"}', None, Model.BELUGA_THINKING_MED)
-    assert not _body_carries_model('{"imageModelName":"GEM_PIX_2"}', None, Model.BELUGA_THINKING_MED)
+    assert not _body_carries_model(
+        '{"imageModelName":"BELUGA"}', None, Model.BELUGA_THINKING_MED
+    )
+    assert not _body_carries_model(
+        '{"imageModelName":"GEM_PIX_2"}', None, Model.BELUGA_THINKING_MED
+    )
 
 
 def test_body_with_the_nb3_token_is_accepted() -> None:
@@ -38,7 +42,9 @@ def test_body_with_the_nb3_token_is_accepted() -> None:
 
 
 def test_parsed_body_models_must_all_be_the_requested_one() -> None:
-    assert _body_carries_model("", (set(), set(), ["BELUGA_THINKING_MED"]), Model.BELUGA_THINKING_MED)
+    assert _body_carries_model(
+        "", (set(), set(), ["BELUGA_THINKING_MED"]), Model.BELUGA_THINKING_MED
+    )
     assert not _body_carries_model("", (set(), set(), ["BELUGA"]), Model.BELUGA_THINKING_MED)
 
 
